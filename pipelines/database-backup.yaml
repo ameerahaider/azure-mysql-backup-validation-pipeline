@@ -1,0 +1,235 @@
+# =========================================================
+# MySQL Backup Pipeline
+# =========================================================
+# Automates daily/weekly/monthly/yearly MySQL backups
+# Stores backups in Azure Blob Storage
+# Encrypts using AES key stored in Azure Key Vault
+# Validates backups and uploads monthly backup to Infomaniak Swiss Backup (S3-compatible)
+# Sends alert if backup fails
+# =========================================================
+
+trigger: none # No CI triggers, this is fully scheduled
+
+# ---------------------------------------------------------
+# Schedule: Daily at 03:00 UTC
+# Weekly/monthly/yearly handled inside script
+# ---------------------------------------------------------
+schedules:
+  - cron: "0 3 * * *"
+    displayName: Daily MySQL Backup
+    branches:
+      include:
+        - main
+    always: true
+
+# ---------------------------------------------------------
+# Variables
+# - db-backup-secrets: DB credentials
+# ---------------------------------------------------------
+variables:
+  - group: db-backup-secrets
+
+# =========================================================
+# Stages
+# =========================================================
+stages:
+  - stage: __default
+    jobs:
+      - job: BackupMySQL
+        displayName: Backup MySQL to Azure Storage
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          # Step 1: Install required tools
+          - task: CmdLine@2
+            displayName: "Install dependencies"
+            inputs:
+              script: |
+                sudo apt-get update
+                sudo apt-get install -y mysql-client gzip openssl azcopy lftp unzip curl
+
+                # Install Rclone (Recommended for S3-compatible endpoints)
+                curl -LO https://downloads.rclone.org/rclone-current-linux-amd64.zip
+                unzip rclone-current-linux-amd64.zip
+                cd rclone-v*-linux-amd64
+                sudo cp rclone /usr/bin/
+                sudo chown root:root /usr/bin/rclone
+                sudo chmod 755 /usr/bin/rclone
+                cd ..
+                rm -rf rclone-v*-linux-amd64 rclone-current-linux-amd64.zip
+                rclone version # should show rclone version
+
+          # Step 2: Run Backup Script
+          - task: CmdLine@2
+            displayName: "Run MySQL backup, encrypt, upload & validate"
+            inputs:
+              script: |
+                set -euo pipefail
+
+                # Start timer
+                START_TIME=$(date +%s)
+
+                # Date variables for rotation
+                BACKUP_DATE=$(date +%F)
+                DAY_OF_WEEK=$(date +%u)    # 1 (Mon) to 7 (Sun)
+                DAY_OF_MONTH=$(date +%d)   # 01 to 31
+                MONTH=$(date +%m)
+
+                # Create Backup: Primary Database
+                BACKUP_NAME_PRIMARY="primary-db-mysql-${BACKUP_DATE}.sql.gz.enc"
+                echo "→ Dumping and encrypting: $BACKUP_NAME_PRIMARY"
+                MYSQL_PWD="$(DB-PASSWORD)" mysqldump \
+                  -h "$(DB-HOST)" \
+                  -u "$(DB-USER)" \
+                  --single-transaction --quick --lock-tables=false "$(DB-NAME-PRIMARY)" | \
+                  gzip -9 | \
+                  openssl enc -aes-256-cbc -salt -pbkdf2 \
+                    -pass pass:"$(AES-BACKUP-KEY)" \
+                    -out "$BACKUP_NAME_PRIMARY"
+
+                # Create Backup: Secondary Database
+                BACKUP_NAME_SECONDARY="secondary-db-mysql-${BACKUP_DATE}.sql.gz.enc"
+                echo "→ Dumping and encrypting: $BACKUP_NAME_SECONDARY"
+                MYSQL_PWD="$(DB-PASSWORD)" mysqldump \
+                  -h "$(DB-HOST)" \
+                  -u "$(DB-USER)" \
+                  --single-transaction --quick --lock-tables=false "$(DB-NAME-SECONDARY)" | \
+                  gzip -9 | \
+                  openssl enc -aes-256-cbc -salt -pbkdf2 \
+                    -pass pass:"$(AES-BACKUP-KEY)" \
+                    -out "$BACKUP_NAME_SECONDARY"
+
+                # Function: upload backups to Azure Storage
+                upload() {
+                  local folder=$1
+                  echo "→ Uploading backups to Azure Storage folder: $folder"
+                  azcopy copy "./$BACKUP_NAME_PRIMARY" "$(STORAGE-URL)/primary-db/${folder}/${BACKUP_NAME_PRIMARY}?$(STORAGE-SAS-TOKEN)" --from-to=LocalBlob
+                  azcopy copy "./$BACKUP_NAME_SECONDARY" "$(STORAGE-URL)/secondary-db/${folder}/${BACKUP_NAME_SECONDARY}?$(STORAGE-SAS-TOKEN)" --from-to=LocalBlob
+                }
+
+                # Function: validate backup integrity
+                validate() {
+                  local folder=$1
+                  echo "→ Validating Primary backup from Azure Storage: $folder"
+                  azcopy copy "$(STORAGE-URL)/primary-db/${folder}/${BACKUP_NAME_PRIMARY}?$(STORAGE-SAS-TOKEN)" "./validate_${BACKUP_NAME_PRIMARY}" --from-to=BlobLocal
+                  openssl enc -d -aes-256-cbc -pbkdf2 -pass pass:"$(AES-BACKUP-KEY)" -in "./validate_${BACKUP_NAME_PRIMARY}" | gunzip > validate_primary.sql
+                  validate_with_db "$(DB-NAME-PRIMARY)" validate_primary.sql
+                  rm -f validate_primary.sql
+
+                  echo "→ Validating Secondary backup from Azure Storage: $folder"
+                  azcopy copy "$(STORAGE-URL)/secondary-db/${folder}/${BACKUP_NAME_SECONDARY}?$(STORAGE-SAS-TOKEN)" "./validate_${BACKUP_NAME_SECONDARY}" --from-to=BlobLocal
+                  openssl enc -d -aes-256-cbc -pbkdf2 -pass pass:"$(AES-BACKUP-KEY)" -in "./validate_${BACKUP_NAME_SECONDARY}" | gunzip > validate_secondary.sql
+                  validate_with_db "$(DB-NAME-SECONDARY)" validate_secondary.sql
+                  rm -f validate_secondary.sql
+                }
+
+                # Function: check all tables exist in backup
+                validate_with_db() {
+                  local db_name=$1
+                  local dump_sql=$2
+
+                  # Get list of tables in the DB
+                  TABLES_DB=$(MYSQL_PWD="$(DB-PASSWORD)" mysql \
+                    -h "$(DB-HOST)" \
+                    -u "$(DB-USER)" \
+                    -D "$db_name" \
+                    -e "SHOW TABLES;" | tail -n +2)
+                  echo "→ DB: $(echo "$TABLES_DB" | wc -l) tables"
+
+                  # Get list of tables in the dump
+                  TABLES_DUMP=$(grep -E '^CREATE TABLE' "$dump_sql" | awk '{print $3}' | sed 's/`//g')
+                  echo "→ Dump: $(echo "$TABLES_DUMP" | wc -l) tables"
+
+                  # Compare tables
+                  MISSING_TABLES=0
+                  for table in $TABLES_DB; do
+                    if ! echo "$TABLES_DUMP" | grep -Fxq "$table"; then
+                      echo "✖ Missing in dump: $table"
+                      MISSING_TABLES=$((MISSING_TABLES + 1))
+                    fi
+                  done
+
+                  # Fail if tables are missing
+                  if [ "$MISSING_TABLES" -gt 0 ]; then
+                    echo "✖ FAIL: $MISSING_TABLES tables missing"
+                    exit 1
+                  else
+                    echo "✔ All tables present"
+                  fi
+                }
+
+                # Function: upload monthly backup to Infomaniak Swiss Backup (S3)
+                upload_swiss() {
+                  echo "→ Configuring and uploading monthly backup via Rclone to Infomaniak Swiss Backup (S3)"
+                  
+                  # --- Rclone Configuration (Necessary for ephemeral build agents) ---
+                  # Rclone requires the config file to be created. We use a temporary one.
+                  # This configures the 'infomaniak_swiss' remote directly in the script.
+                  cat > /tmp/rclone.conf << EOF
+                [infomaniak_swiss]
+                type = s3
+                provider = Other
+                access_key_id = $(SWISS-ACCESS-KEY)
+                secret_access_key = $(SWISS-SECRET-KEY)
+                endpoint = $(SWISS-ENDPOINT)
+                region = 
+                acl = 
+                force_path_style = true
+                EOF
+
+                  # --- Rclone Upload Command ---
+                  rclone --config /tmp/rclone.conf copy \
+                      "./$BACKUP_NAME_PRIMARY" \
+                      infomaniak_swiss:"$(SWISS-BUCKET)"/monthly/ \
+                      -v # Verbose output
+
+                  rclone --config /tmp/rclone.conf copy \
+                      "./$BACKUP_NAME_SECONDARY" \
+                      infomaniak_swiss:"$(SWISS-BUCKET)"/monthly/ \
+                      -v # Verbose output
+
+                  echo "✔ Rclone upload complete."
+                  rm /tmp/rclone.conf
+                }
+
+                # Upload & validate daily backup  
+                upload daily
+                validate daily
+
+
+
+                # Upload & validate weekly backup
+                if [ "$DAY_OF_WEEK" -eq 7 ]; then
+                  upload weekly
+                  validate weekly
+                fi
+
+                # Upload to Azure +  & validate monthly backup
+                if [ "$DAY_OF_MONTH" -eq 01 ]; then
+                  upload monthly
+                  validate monthly
+
+                  # Upload Monthly Backup to Swiss Backup (S3)
+                  upload_swiss
+                  
+                  # Yearly backup (January 1)
+                  if [ "$MONTH" -eq 01 ]; then
+                    upload yearly
+                    validate yearly
+                  fi
+                fi
+
+                # Summary and cleanup
+                echo "→ Backup size Primary: $(du -h "$BACKUP_NAME_PRIMARY" | cut -f1)"
+                echo "→ Backup size Secondary: $(du -h "$BACKUP_NAME_SECONDARY" | cut -f1)"
+
+                # Job duration
+                END_TIME=$(date +%s)
+                ELAPSED_TIME=$(( END_TIME - START_TIME ))
+                echo "→ Total job duration: ${ELAPSED_TIME} seconds"
+
+                # Cleanup local files
+                echo "→ Cleaning up local files"
+                rm -f "$BACKUP_NAME_PRIMARY" "$BACKUP_NAME_SECONDARY"
+                rm -f ./validate_*
